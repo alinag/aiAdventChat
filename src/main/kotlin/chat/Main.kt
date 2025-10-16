@@ -2,6 +2,8 @@ package chat
 
 import io.ktor.client.*
 import kotlinx.coroutines.runBlocking
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 
 private const val HELP = """
 Команды:
@@ -57,19 +59,69 @@ fun main(args: Array<String>) = runBlocking {
                     .onSuccess { println(green("bot> $it")) }
                     .onFailure { println(gray("[ошибка /retry: ${it.message}]")) }
             }
+
             input.startsWith("/save ") -> {
                 when {
                     input.startsWith("/save json ") -> {
                         val path = input.removePrefix("/save json ").trim().ifBlank { "chat.json" }
                         session.saveJson(path)
                     }
+
                     input.startsWith("/save md ") -> {
                         val path = input.removePrefix("/save md ").trim().ifBlank { "chat.md" }
                         session.saveMarkdown(path)
                     }
+
                     else -> println(gray("[уточните: /save json <file> | /save md <file>]"))
                 }
             }
+
+            input.startsWith("/json") -> {
+                val query = input.removePrefix("/json").trim()
+                if (query.isBlank()) {
+                    println(gray("[подсказка] Использование: /json <вопрос>"))
+                    continue@loop
+                }
+
+                val systemJson = """
+        Вы — сервис, который отвечает только валидным JSON-объектом.
+        Ключи (строго эти и только они):
+        - "answer": краткий полезный ответ по-русски.
+        - "category": 1–3 слова — суть вопроса.
+        - "image": абсолютный URL https://...; если нет конкретного — дайте ссылку поиска картинок по теме (Google Images).
+        Правила:
+        - Никакого текста вне JSON; без Markdown, без комментариев.
+        - Все значения — строки.
+    """.trimIndent()
+
+                // Если включён EchoProvider — сформируем JSON локально.
+                if (provider is EchoProvider) {
+                    val topic = query.split(Regex("\\s+")).take(2).joinToString(" ").ifBlank { "общая тема" }
+                    val url = "https://www.google.com/search?tbm=isch&q=" +
+                            URLEncoder.encode(topic, StandardCharsets.UTF_8)
+                    val json = """{"ответ":"Эхо: ${
+                        query.replace(
+                            "\"",
+                            "\\\""
+                        )
+                    }","тема вопроса в двух словах":"$topic","ссылка на изображение по теме":"$url"}"""
+                    println(green("bot> $json"))
+                } else {
+                    val msgs = listOf(
+                        Message(Role.system.name, systemJson),
+                        Message(Role.user.name, query)
+                    )
+                    runCatching { provider.complete(msgs) }
+                        .onSuccess { raw ->
+                            val out = raw.trim()
+                            // Если модель вдруг прислала текст вокруг JSON — вытащим первую {...}
+                            val jsonOnly = Regex("\\{[\\s\\S]*\\}").find(out)?.value ?: out
+                            println(green("bot> $jsonOnly"))
+                        }
+                        .onFailure { println(gray("[ошибка /json: ${it.message}]")) }
+                }
+            }
+
             input.isBlank() -> Unit
             else -> {
                 runCatching { session.sendAndReceive(input) }
