@@ -2,6 +2,9 @@ package chat
 
 import io.ktor.client.*
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonPrimitive
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
@@ -41,6 +44,14 @@ fun main(args: Array<String>) = runBlocking {
     }
 
     val session = ChatSession(provider, cfg)
+
+    var clarify: ClarifyState? = null
+
+    fun askNext(state: ClarifyState) {
+        println(green("bot> ${state.nextQuestion()}"))
+        println(gray("[ответьте текстом; /cancel — отмена]"))
+    }
+
     println(gray("Провайдер: $providerName | Модель: ${cfg.model} | База: ${cfg.apiBaseUrl}${cfg.endpointPath}"))
     println(gray("Введите сообщение. /help — список команд."))
 
@@ -48,6 +59,43 @@ fun main(args: Array<String>) = runBlocking {
         print(cyan("you> "))
         val line = readlnOrNull() ?: break
         val input = if (line.trim() == "<<<") readMultiline() else line
+
+        if (clarify != null && !input.startsWith("/")) {
+            val state = clarify!!
+            val answer = input.trim()
+            if (answer.isNotEmpty()) state.answers += answer
+
+            if (state.hasNext) {
+                askNext(state)
+            } else {
+                // Все ответы собраны — просим модель выдать финальный ответ на исходный вопрос
+                val qa = state.questions.indices.joinToString("\n") { i ->
+                    val q = state.questions[i]
+                    val a = state.answers.getOrNull(i).orEmpty()
+                    "${i + 1}) Вопрос: $q\n   Ответ: $a"
+                }
+
+                val synthesis = """
+            Ты — компетентный ассистент. На основе исходного запроса и уточняющих ответов пользователя
+            дай ПРЯМОЙ очень подробный финальный ответ на исходный вопрос пользователя. 
+            
+           Ответ: основная рекомендация/решение/разъяснение.
+            
+            Исходный запрос:
+            "${state.topic}"
+
+            Уточнения пользователя:
+            $qa
+        """.trimIndent()
+
+                runCatching { session.sendAndReceive(synthesis) }
+                    .onSuccess { println(green("bot> $it")) }
+                    .onFailure { println(gray("[ошибка финализации: ${it.message}]")) }
+
+                clarify = null
+            }
+            continue@loop
+        }
 
         when {
             input.equals("/exit", ignoreCase = true) -> break@loop
@@ -121,6 +169,54 @@ fun main(args: Array<String>) = runBlocking {
                         .onFailure { println(gray("[ошибка /json: ${it.message}]")) }
                 }
             }
+
+            input.startsWith("/вопрос") -> {
+                val arg = input.removePrefix("/вопрос").trim()
+                if (arg.isBlank()) {
+                    println(gray("[подсказка] Использование: /вопрос <исходный вопрос/тема>"))
+                    continue@loop
+                }
+                val query = arg
+                if (clarify != null) {
+                    println(gray("[замечание] Предыдущий опрос будет перезапущен.]"))
+                    clarify = null
+                }
+
+                val instr = """
+        Ты — ассистент, который сначала уточняет требования вопроса пользователя, а затем отвечает.
+        Пользовательский вопрос/тема: "$query".
+        Сформируй НЕ БОЛЕЕ 5 коротких уточняющих вопросов, от общих к частным.
+        Ответь СТРОГО одним JSON-массивом строк: ["вопрос 1", "вопрос 2", ...].
+        Никакого текста вне JSON.
+    """.trimIndent()
+
+                val reply = runCatching { session.sendAndReceive(instr) }
+                    .onFailure { println(gray("[ошибка /вопрос: ${it.message}]")) }
+                    .getOrNull()
+
+                if (reply == null) continue@loop
+
+                val questions: List<String> = runCatching {
+                    val je = Json.parseToJsonElement(reply.trim())
+                    je.jsonArray.map { it.jsonPrimitive.content.trim() }.filter { it.isNotBlank() }.take(5)
+                }.getOrElse {
+                    // Fallback: выдернем вопросы из текста
+                    reply.lines()
+                        .map { it.trim().trimStart('-', '*').trim() }
+                        .filter { it.endsWith("?") && it.length > 2 }
+                        .take(5)
+                }
+
+                if (questions.isEmpty()) {
+                    println(gray("[/вопрос] Модель не вернула понятных вопросов. Исходный ответ ниже:"))
+                    println(green("bot> ${reply.trim()}"))
+                    continue@loop
+                }
+
+                clarify = ClarifyState(topic = query, questions = questions.toList())
+                askNext(clarify!!)
+            }
+
 
             input.isBlank() -> Unit
             else -> {
