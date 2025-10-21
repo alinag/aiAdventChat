@@ -53,6 +53,7 @@ fun main(args: Array<String>) = runBlocking {
     }
 
     println(gray("Провайдер: $providerName | Модель: ${cfg.model} | База: ${cfg.apiBaseUrl}${cfg.endpointPath}"))
+    println(green("| Температура: ${cfg.requestTemperature} |"))
     println(gray("Введите сообщение. /help — список команд."))
 
     loop@ while (true) {
