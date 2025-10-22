@@ -43,6 +43,15 @@ fun main(args: Array<String>) = runBlocking {
         }
     }
 
+    fun printUsageIfAny() {
+        if (provider is LLMHttpProvider) {
+            provider.lastUsage?.let {
+                println(gray("[tokens: prompt=${it.prompt}, completion=${it.completion}, total=${it.total}]"))
+            }
+        }
+    }
+
+
     val session = ChatSession(provider, cfg)
 
     var clarify: ClarifyState? = null
@@ -52,8 +61,9 @@ fun main(args: Array<String>) = runBlocking {
         println(gray("[ответьте текстом; /cancel — отмена]"))
     }
 
-    println(gray("Провайдер: $providerName | Модель: ${cfg.model} | База: ${cfg.apiBaseUrl}${cfg.endpointPath}"))
+    println(gray("Провайдер: $providerName | Температура: ${cfg.requestTemperature} | База: ${cfg.apiBaseUrl}${cfg.endpointPath}"))
     println(green("| Температура: ${cfg.requestTemperature} |"))
+    println(green("| Модель: ${cfg.model} |"))
     println(gray("Введите сообщение. /help — список команд."))
 
     loop@ while (true) {
@@ -221,8 +231,14 @@ fun main(args: Array<String>) = runBlocking {
 
             input.isBlank() -> Unit
             else -> {
+                val startTime = System.currentTimeMillis()
+//                println(gray("timestamp: " + System.currentTimeMillis()))
                 runCatching { session.sendAndReceive(input) }
-                    .onSuccess { println(green("bot> $it")) }
+                    .onSuccess {
+                        println(green("bot> $it"))
+                        printUsageIfAny()
+                        println(gray("time: " + (System.currentTimeMillis() - startTime) + " milliseconds"))
+                    }
                     .onFailure { println(gray("[ошибка: ${it.message}]")) }
             }
         }

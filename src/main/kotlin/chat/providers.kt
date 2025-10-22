@@ -26,6 +26,10 @@ class LLMHttpProvider(
     private val config: AppConfig
 ) : ChatProvider {
 
+    // последняя статистика токенов (для чтения из Main.kt)
+    var lastUsage: TokenUsage? = null
+        private set
+
     @Serializable
     private data class ChatCompletionRequest(
         val model: String,
@@ -37,34 +41,32 @@ class LLMHttpProvider(
     @Serializable
     private data class ChatCompletionResponse(
         val id: String? = null,
-        val objectType: String? = null,
+        @SerialName("object") val objectType: String? = null,
         val created: Long? = null,
         val choices: List<Choice> = emptyList(),
+        val usage: Usage? = null,                 // 👈 добавили
         val error: ApiError? = null
     ) {
-        @Serializable
-        data class Choice(
+        @Serializable data class Choice(
             val index: Int,
             val message: Message? = null,
             val finish_reason: String? = null
         )
+        @Serializable data class ApiError(val message: String? = null, val type: String? = null)
 
+        // поле usage из API (OpenAI-/Groq-/OpenRouter-совместимое)
         @Serializable
-        data class ApiError(
-            val message: String? = null,
-            val type: String? = null
+        data class Usage(
+            @SerialName("prompt_tokens") val promptTokens: Int = 0,
+            @SerialName("completion_tokens") val completionTokens: Int = 0,
+            @SerialName("total_tokens") val totalTokens: Int = 0
         )
     }
 
     override suspend fun complete(messages: List<Message>): String {
         return retry(times = 3, baseDelayMs = 300) {
             val url = config.apiBaseUrl.trimEnd('/') + config.endpointPath
-            val request = ChatCompletionRequest(
-                model = config.model,
-                messages = messages,
-                temperature = config.requestTemperature,
-                stream = false
-            )
+            val request = ChatCompletionRequest(config.model, messages, config.requestTemperature, false)
             val resp: HttpResponse = client.post(url) {
                 contentType(ContentType.Application.Json)
                 accept(ContentType.Application.Json)
@@ -78,6 +80,16 @@ class LLMHttpProvider(
             }
 
             val parsed: ChatCompletionResponse = resp.body()
+
+            // 👇 запоминаем usage (если провайдер его вернул)
+            lastUsage = parsed.usage?.let {
+                TokenUsage(
+                    prompt = it.promptTokens,
+                    completion = it.completionTokens,
+                    total = it.totalTokens
+                )
+            }
+
             parsed.error?.message?.let { throw RuntimeException("API error: $it") }
 
             parsed.choices.firstOrNull()?.message?.content
@@ -85,6 +97,8 @@ class LLMHttpProvider(
         }
     }
 }
+
+data class TokenUsage(val prompt: Int, val completion: Int, val total: Int)
 
 private suspend fun <T> retry(times: Int, baseDelayMs: Long, block: suspend () -> T): T {
     var attempt = 0
