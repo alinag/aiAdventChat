@@ -61,6 +61,33 @@ fun main(args: Array<String>) = runBlocking {
         println(gray("[ответьте текстом; /cancel — отмена]"))
     }
 
+    fun printSpec(d: SpecDraft) {
+        println(green("bot> [Агент-1] Черновик"))
+        println("- summary: ${d.summary}")
+        println("- goals:")
+        d.goals.forEach { println("  • $it") }
+        println("- requirements:")
+        d.requirements.forEach { println("  • $it") }
+        if (d.risks.isNotEmpty()) {
+            println("- risks:"); d.risks.forEach { println("  • $it") }
+        }
+        if (d.acceptance.isNotEmpty()) {
+            println("- acceptance:"); d.acceptance.forEach { println("  • $it") }
+        }
+    }
+
+    fun printReview(r: ReviewReport) {
+        println(green("bot> [Агент-2] Проверка"))
+        println("- ok: ${r.ok}  | score: ${r.score}")
+        if (r.issues.isNotEmpty()) {
+            println("- issues:"); r.issues.forEach { println("  • $it") }
+        }
+        if (r.suggestions.isNotEmpty()) {
+            println("- suggestions:"); r.suggestions.forEach { println("  • $it") }
+        }
+    }
+
+
     println(gray("Провайдер: $providerName | Температура: ${cfg.requestTemperature} | База: ${cfg.apiBaseUrl}${cfg.endpointPath}"))
     println(green("| Температура: ${cfg.requestTemperature} |"))
     println(green("| Модель: ${cfg.model} |"))
@@ -134,6 +161,58 @@ fun main(args: Array<String>) = runBlocking {
                     else -> println(gray("[уточните: /save json <file> | /save md <file>]"))
                 }
             }
+
+            input.startsWith("/agents") -> {
+                val topic = input.removePrefix("/agents").trim()
+                if (topic.isBlank()) {
+                    println(gray("[подсказка] Использование: /agents <тема/исходный запрос>"))
+                    continue@loop
+                }
+
+                // Готовим провайдеры отдельно — можно указать разные модели для агентов
+                val prov1: ChatProvider
+                val prov2: ChatProvider
+                if (providerName == "llm") {
+                    // создаём отдельные клиенты (или переиспользуй один — как удобно)
+                    val client1 = buildHttpClient()
+                    val client2 = buildHttpClient()
+                    val cfg1 = cfg.copy(model = (cfg.modelAgent1 ?: cfg.model))
+                    val cfg2 = cfg.copy(model = (cfg.modelAgent2 ?: cfg.model))
+                    prov1 = LLMHttpProvider(client1, cfg1)
+                    prov2 = LLMHttpProvider(client2, cfg2)
+                } else {
+                    prov1 = EchoProvider()
+                    prov2 = EchoProvider()
+                }
+
+                // АГЕНТ-1
+                val draft: SpecDraft? = if (prov1 is EchoProvider) {
+                    Agent1SpecBuilderEcho().buildOffline(topic)
+                } else {
+                    runCatching { Agent1SpecBuilder(prov1).build(topic) }
+                        .onFailure { println(gray("[Агент-1 ошибка]: ${it.message}")) }
+                        .getOrNull()
+                }
+
+                if (draft == null) continue@loop
+                printSpec(draft)
+
+                // АГЕНТ-2
+                val review: ReviewReport? = if (prov2 is EchoProvider) {
+                    Agent2ReviewerEcho().reviewOffline(draft)
+                } else {
+                    runCatching { Agent2Reviewer(prov2).review(draft) }
+                        .onFailure { println(gray("[Агент-2 ошибка]: ${it.message}")) }
+                        .getOrNull()
+                }
+
+                if (review != null) {
+                    printReview(review)
+                    // простой итог для задания: второй агент проверил работу первого
+                    println(green("bot> Итог: работа первого агента ${if (review.ok) "принята" else "требует доработки"} (score=${review.score})."))
+                }
+            }
+
 
             input.startsWith("/json") -> {
                 val query = input.removePrefix("/json").trim()

@@ -8,21 +8,18 @@ object ConfigLoader {
         fun e(key: String): String? = System.getenv(key) ?: env?.get(key)
 
         val apiBase = e("API_BASE_URL") ?: "https://api.openai.com"
-        val apiKey = e("OPENAI_API_KEY") ?: e("LLM_API_KEY") ?: e("API_KEY")
-        val model  = e("MODEL") ?: "gpt-3.5-turbo"
+        val apiKey  = e("OPENAI_API_KEY") ?: e("LLM_API_KEY") ?: e("API_KEY")
+        val model   = e("MODEL") ?: "gpt-3.5-turbo"
         val endpoint = e("ENDPOINT_PATH") ?: "/v1/chat/completions"
         val temperature = e("TEMPERATURE")?.toDoubleOrNull()
         val maxHistory = e("MAX_HISTORY")?.toIntOrNull() ?: 30
 
+        // 👇 читаем отдельные модели (необязательно)
+        val m1 = e("MODEL_AGENT1")
+        val m2 = e("MODEL_AGENT2")
+
         if (apiKey.isNullOrBlank()) {
-            println(
-                gray(
-                    """
-                    [внимание] Не найден API ключ (env: OPENAI_API_KEY/LLM_API_KEY/API_KEY).
-                    Можно поработать с Echo режимом: запусти с аргументом --provider=echo
-                    """.trimIndent()
-                )
-            )
+            println(gray("[внимание] Не найден API ключ. Можно использовать Echo режим (--provider=echo)."))
         }
 
         return AppConfig(
@@ -31,7 +28,9 @@ object ConfigLoader {
             model = model,
             endpointPath = endpoint,
             requestTemperature = temperature,
-            maxHistory = maxHistory
+            maxHistory = maxHistory,
+            modelAgent1 = m1,
+            modelAgent2 = m2
         )
     }
 }
