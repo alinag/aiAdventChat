@@ -1,12 +1,24 @@
 package chat
 
 import io.ktor.client.*
+import io.ktor.client.engine.cio.CIO
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import io.modelcontextprotocol.kotlin.sdk.client.Client
+import io.modelcontextprotocol.kotlin.sdk.client.WebSocketClientTransport
+import io.modelcontextprotocol.kotlin.sdk.client.SSEClientTransport
+import io.modelcontextprotocol.kotlin.sdk.client.StdioClientTransport
+import io.modelcontextprotocol.kotlin.sdk.Implementation
+import kotlinx.io.asSink
+import kotlinx.io.asSource
+import kotlinx.io.buffered
+import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.client.plugins.sse.SSE
+
 
 private const val HELP = """
 Команды:
@@ -213,6 +225,20 @@ fun main(args: Array<String>) = runBlocking {
                 }
             }
 
+            input.startsWith("/mcp-tools") -> {
+                val arg = input.removePrefix("/mcp-tools").trim()
+                if (arg.isBlank()) {
+                    println(gray("[подсказка] /mcp-tools <ws://.. | http://.. | команда_для_STDIO_сервера>"))
+                    println(gray("Примеры:"))
+                    println(gray("  /mcp-tools ws://localhost:8000/mcp"))
+                    println(gray("  /mcp-tools http://localhost:8000/mcp"))
+                    println(gray("  /mcp-tools uv run server fastmcp_quickstart stdio"))
+                    continue@loop
+                }
+                runCatching { listMcpTools(arg) }
+                    .onFailure { println(gray("[MCP ошибка] ${it.message}")) }
+            }
+
 
             input.startsWith("/json") -> {
                 val query = input.removePrefix("/json").trim()
@@ -336,4 +362,50 @@ private fun readMultiline(): String {
         lines += l
     }
     return lines.joinToString("\n")
+}
+suspend fun listMcpTools(conn: String) {
+    val client = Client(clientInfo = Implementation(name = "kotlin-console-client", version = "1.0.0"))
+
+    var http: HttpClient? = null
+    var proc: Process? = null
+
+    val transport = when {
+        // ws(s)://  -> WebSocket
+        conn.startsWith("ws://", ignoreCase = true) || conn.startsWith("wss://", ignoreCase = true) -> {
+            http = HttpClient(CIO) { install(WebSockets) }
+            WebSocketClientTransport(http, conn) // (client, urlString)
+        }
+
+        // http(s):// -> SSE
+        conn.startsWith("http://", ignoreCase = true) || conn.startsWith("https://", ignoreCase = true) -> {
+            http = HttpClient(CIO) { install(SSE) }
+            SSEClientTransport(http, conn) // (client, urlString)
+        }
+
+        else -> {
+            // STDIO: запускаем локальный MCP-сервер как процесс
+            val cmd = Regex("\\s+").split(conn).filter { it.isNotBlank() }
+            proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            // позиционные параметры: input, output (при необходимости — ещё и charset)
+            StdioClientTransport(proc.inputStream.asSource().buffered(), proc.outputStream.asSink().buffered())
+        }
+    }
+
+    try {
+        client.connect(transport)
+        val tools = client.listTools().tools
+        if (tools.isEmpty()) {
+            println(gray("[MCP] Инструментов не найдено"))
+        } else {
+            println(green("bot> Доступные инструменты (${tools.size}):"))
+            tools.forEach { t ->
+                val desc = t.description?.let { " — $it" } ?: ""
+                println(" • ${t.name}$desc")
+            }
+        }
+    } finally {
+        client.close()
+        http?.close()
+        proc?.destroy()
+    }
 }
