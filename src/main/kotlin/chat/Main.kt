@@ -18,6 +18,12 @@ import kotlinx.io.asSource
 import kotlinx.io.buffered
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.sse.SSE
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
 
 
 private const val HELP = """
@@ -333,6 +339,99 @@ fun main(args: Array<String>) = runBlocking {
                 askNext(clarify!!)
             }
 
+            input.startsWith("/mcp_weather") -> {
+                val rest = input.removePrefix("/mcp_weather").trim()
+                if (rest.isBlank()) {
+                    println(gray("[подсказка] /weather <mcp-url> <город | lat,lon> [days] [units: metric|imperial]"))
+                    println(gray("пример: /mcp_weather http://127.0.0.1:8000 Tbilisi 4 metric"))
+                    continue@loop
+                }
+
+                // 1) URL MCP + остальная строка
+                val sp = rest.split(Regex("\\s+"), limit = 2)
+                if (sp.size < 2) {
+                    println(gray("[ошибка] укажите MCP URL и местоположение"))
+                    continue@loop
+                }
+                val url = sp[0]
+                var tail = sp[1].trim()
+
+                // 2) Считаем из хвоста units и days (если есть)
+                var units: String? = null
+                var days: Int? = null
+
+                val tokens = tail.split(Regex("\\s+"))
+                if (tokens.isNotEmpty()) {
+                    val last = tokens.last()
+                    if (last.equals("metric", true) || last.equals("imperial", true)) {
+                        units = last.lowercase()
+                        tail = tokens.dropLast(1).joinToString(" ")
+                    }
+                }
+                val tokens2 = tail.split(Regex("\\s+"))
+                if (tokens2.isNotEmpty()) {
+                    val last2 = tokens2.last()
+                    val d = last2.toIntOrNull()
+                    if (d != null) {
+                        days = d
+                        tail = tokens2.dropLast(1).joinToString(" ")
+                    }
+                }
+
+                // 3) Формируем JSON-аргументы для инструмента
+                val args: JsonObject = if (tail.contains(",")) {
+                    val parts = tail.split(",")
+                    val lat = parts.getOrNull(0)?.trim()?.toDoubleOrNull()
+                    val lon = parts.getOrNull(1)?.trim()?.toDoubleOrNull()
+                    if (lat == null || lon == null) {
+                        println(gray("[ошибка] координаты должны быть в формате lat,lon"))
+                        continue@loop
+                    }
+                    buildJsonObject {
+                        put("lat", JsonPrimitive(lat))
+                        put("lon", JsonPrimitive(lon))
+                        days?.let { put("days", JsonPrimitive(it.coerceIn(1, 7))) }
+                        units?.let { put("units", JsonPrimitive(it)) }
+                    }
+                } else {
+                    val city = tail.trim()
+                    if (city.isBlank()) {
+                        println(gray("[ошибка] укажите город или координаты"))
+                        continue@loop
+                    }
+                    buildJsonObject {
+                        put("city", JsonPrimitive(city))
+                        days?.let { put("days", JsonPrimitive(it.coerceIn(1, 7))) }
+                        units?.let { put("units", JsonPrimitive(it)) }
+                    }
+                }
+
+                // 4) Вызов MCP-инструмента
+                val struct: JsonObject? = try {
+                    mcpCall(url, "weather_forecast", args)
+                } catch (t: Throwable) {
+                    println(gray("[MCP ошибка] ${t.message}"))
+                    null
+                }
+
+                // 5) Красивая печать structuredContent: { meta: {..}, list: [ ... ] }
+                if (struct != null) {
+                    val obj = struct.jsonObject
+                    val arr = obj["list"]?.jsonArray
+                    if (arr != null && arr.isNotEmpty()) {
+                        println(green("bot> Краткая сводка:"))
+                        for (day in arr) {
+                            val o = day.jsonObject
+                            val date = o["date"]?.jsonPrimitive?.content ?: "—"
+                            val tMin = o["t_min"]?.jsonPrimitive?.doubleOrNull
+                            val tMax = o["t_max"]?.jsonPrimitive?.doubleOrNull
+                            val p = o["precip_prob"]?.jsonPrimitive?.intOrNull
+                            println(" • $date: ${tMin ?: "?"}..${tMax ?: "?"}°, осадки ${p ?: 0}%")
+                        }
+                    }
+                }
+            }
+
 
             input.isBlank() -> Unit
             else -> {
@@ -363,6 +462,7 @@ private fun readMultiline(): String {
     }
     return lines.joinToString("\n")
 }
+
 suspend fun listMcpTools(conn: String) {
     val client = Client(clientInfo = Implementation(name = "kotlin-console-client", version = "1.0.0"))
 
@@ -407,5 +507,42 @@ suspend fun listMcpTools(conn: String) {
         client.close()
         http?.close()
         proc?.destroy()
+    }
+}
+
+suspend fun mcpCall(url: String, tool: String, args: JsonObject): JsonObject? {
+    val client = Client(clientInfo = Implementation("kotlin-console-client","1.0.0"))
+    var http: HttpClient? = null
+    var proc: Process? = null
+
+    val transport = when {
+        url.startsWith("ws://", true) || url.startsWith("wss://", true) -> {
+            http = HttpClient(CIO) { install(WebSockets) }
+            WebSocketClientTransport(http!!, url)
+        }
+        url.startsWith("http://", true) || url.startsWith("https://", true) -> {
+            http = HttpClient(CIO) { install(SSE) }
+            SSEClientTransport(http!!, url)
+        }
+        else -> {
+            val cmd = Regex("\\s+").split(url).filter { it.isNotBlank() }
+            proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            val inSrc = proc!!.inputStream.asSource().buffered()
+            val outSnk = proc!!.outputStream.asSink().buffered()
+            StdioClientTransport(inSrc, outSnk)
+        }
+    }
+
+    return try {
+        client.connect(transport)
+        val res = client.callTool(tool, args)
+        // печать человеко-понятного ответа
+        val text = res?.content?.filterIsInstance<io.modelcontextprotocol.kotlin.sdk.TextContent>()?.firstOrNull()?.text
+        val struct = res?.structuredContent
+        if (!text.isNullOrBlank()) println(green("bot> $text"))
+        if (struct != null) println(gray(struct.toString()))
+        struct
+    } finally {
+        client.close(); http?.close(); proc?.destroy()
     }
 }
